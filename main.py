@@ -1,26 +1,30 @@
 import os
 import re
 import sqlite3
-
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-
-# ─────────────────────────────────────────────
-# CONFIG
-# ─────────────────────────────────────────────
+# -------------------- CONFIG --------------------
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 PENDING_CHANNEL_ID = 1585835352780705914
 COMPLETED_CHANNEL_ID = 1585835381126078464
 
+# Optional: set this environment variable to your support/staff role ID.
+SUPPORT_ROLE_ID = int(os.getenv("SUPPORT_ROLE_ID", "0") or 0)
+
+if not TOKEN:
+    raise RuntimeError("Missing DISCORD_TOKEN environment variable.")
+
+# -------------------- DATABASE --------------------
+
 DB = sqlite3.connect("bot_settings.db")
 DB.execute("""
     CREATE TABLE IF NOT EXISTS settings (
-        guild_id INTEGER,
-        setting TEXT,
+        guild_id INTEGER NOT NULL,
+        setting TEXT NOT NULL,
         value TEXT,
         PRIMARY KEY (guild_id, setting)
     )
@@ -44,14 +48,9 @@ def set_setting(guild_id: int, setting: str, value: str):
     DB.commit()
 
 
-# ─────────────────────────────────────────────
-# BOT
-# ─────────────────────────────────────────────
+# -------------------- BOT --------------------
 
 intents = discord.Intents.default()
 intents.members = True
-# Your current bot uses slash commands and does not read ordinary message text.
 intents.message_content = False
 
-
-class StoreBot(commands.Bot):
