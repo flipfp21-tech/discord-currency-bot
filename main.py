@@ -1,354 +1,389 @@
 
-import os
-import re
-import sqlite3
-
 import discord
 from discord import app_commands
 from discord.ext import commands
+import os
+import sqlite3
 
-# ---------------- CONFIG ----------------
+# ==============================
+# CONFIGURATION
+# ==============================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+
+if not TOKEN:
+    raise RuntimeError("Missing DISCORD_TOKEN environment variable!")
 
 PENDING_CHANNEL_ID = 1585835352780705914
 COMPLETED_CHANNEL_ID = 1585835381126078464
 
-try:
-    SUPPORT_ROLE_ID = int(os.getenv("SUPPORT_ROLE_ID", "0") or 0)
-except ValueError:
-    SUPPORT_ROLE_ID = 0
+SUPPORT_ROLE_ID = 0  # Replace with your support role ID, or leave 0
 
-if not TOKEN:
-    raise RuntimeError("Missing DISCORD_TOKEN in Railway Variables.")
+# ==============================
+# DATABASE
+# ==============================
 
-# ---------------- DATABASE ----------------
+db = sqlite3.connect("bot_settings.db")
+cursor = db.cursor()
 
-DB = sqlite3.connect("bot_settings.db")
-DB.execute("""
+cursor.execute("""
 CREATE TABLE IF NOT EXISTS settings (
-    guild_id INTEGER NOT NULL,
-    setting TEXT NOT NULL,
-    value TEXT,
-    PRIMARY KEY (guild_id, setting)
+    key TEXT PRIMARY KEY,
+    value TEXT
 )
 """)
-DB.commit()
+db.commit()
 
 
-def get_setting(guild_id, setting):
-    row = DB.execute(
-        "SELECT value FROM settings WHERE guild_id=? AND setting=?",
-        (guild_id, setting)
-    ).fetchone()
-    return row[0] if row else None
-
-
-def set_setting(guild_id, setting, value):
-    DB.execute(
-        "INSERT OR REPLACE INTO settings VALUES (?, ?, ?)",
-        (guild_id, setting, value)
+def get_setting(key, default=None):
+    cursor.execute(
+        "SELECT value FROM settings WHERE key = ?",
+        (key,)
     )
-    DB.commit()
+    result = cursor.fetchone()
+    return result[0] if result else default
 
 
-# ---------------- BOT ----------------
+def set_setting(key, value):
+    cursor.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+        (key, str(value))
+    )
+    db.commit()
+
+
+# ==============================
+# BOT SETUP
+# ==============================
 
 intents = discord.Intents.default()
 intents.members = True
-intents.message_content = False
+
+bot = commands.Bot(
+    command_prefix="!",
+    intents=intents
+)
 
 
-class StoreBot(commands.Bot):
-    async def setup_hook(self):
-        self.add_view(TicketPanel())
-        self.add_view(TicketControls())
-
-        try:
-            synced = await self.tree.sync()
-            print(f"Synced {len(synced)} slash commands.")
-        except discord.HTTPException as error:
-            print(f"Command sync error: {error}")
-
-
-bot = StoreBot(command_prefix="!", intents=intents)
-
-
-# ---------------- HELPERS ----------------
-
-def is_support_staff(member):
-    return (
-        member.guild_permissions.manage_channels
-        or (
-            SUPPORT_ROLE_ID != 0
-            and any(role.id == SUPPORT_ROLE_ID for role in member.roles)
-        )
+def admin_only():
+    return app_commands.checks.has_permissions(
+        manage_channels=True
     )
 
 
 async def get_text_channel(guild, channel_id):
     channel = guild.get_channel(channel_id)
 
-    if isinstance(channel, discord.TextChannel):
-        return channel
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
 
-    try:
-        channel = await guild.fetch_channel(channel_id)
-        if isinstance(channel, discord.TextChannel):
-            return channel
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-        pass
-
-    return None
+    return channel if isinstance(channel, discord.TextChannel) else None
 
 
-# ---------------- MODERATION ----------------
+# ==============================
+# READY
+# ==============================
 
-@bot.tree.command(name="lock", description="Lock this channel.")
-@app_commands.checks.has_permissions(manage_channels=True)
+@bot.event
+async def on_ready():
+    await bot.tree.sync()
+    print(f"Bot online: {bot.user}")
+
+
+# ==============================
+# LOCK CHANNEL
+# ==============================
+
+@bot.tree.command(name="lock", description="Lock this channel")
+@admin_only()
 async def lock(interaction: discord.Interaction):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(
-            "Use this in a text channel.", ephemeral=True
-        )
-
-    overwrite = interaction.channel.overwrites_for(
-        interaction.guild.default_role
-    )
-    overwrite.send_messages = False
-
     await interaction.channel.set_permissions(
-        interaction.guild.default_role, overwrite=overwrite
+        interaction.guild.default_role,
+        send_messages=False
     )
-    await interaction.response.send_message("🔒 Channel locked.")
+
+    await interaction.response.send_message(
+        "🔒 Channel locked!"
+    )
 
 
-@bot.tree.command(name="unlock", description="Unlock this channel.")
-@app_commands.checks.has_permissions(manage_channels=True)
+# ==============================
+# UNLOCK CHANNEL
+# ==============================
+
+@bot.tree.command(name="unlock", description="Unlock this channel")
+@admin_only()
 async def unlock(interaction: discord.Interaction):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(
-            "Use this in a text channel.", ephemeral=True
-        )
-
-    overwrite = interaction.channel.overwrites_for(
-        interaction.guild.default_role
-    )
-    overwrite.send_messages = None
-
     await interaction.channel.set_permissions(
-        interaction.guild.default_role, overwrite=overwrite
+        interaction.guild.default_role,
+        send_messages=None
     )
-    await interaction.response.send_message("🔓 Channel unlocked.")
+
+    await interaction.response.send_message(
+        "🔓 Channel unlocked!"
+    )
 
 
-@bot.tree.command(name="hide", description="Hide this channel.")
-@app_commands.checks.has_permissions(manage_channels=True)
+# ==============================
+# HIDE CHANNEL
+# ==============================
+
+@bot.tree.command(name="hide", description="Hide this channel")
+@admin_only()
 async def hide(interaction: discord.Interaction):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(
-            "Use this in a text channel.", ephemeral=True
-        )
-
-    overwrite = interaction.channel.overwrites_for(
-        interaction.guild.default_role
-    )
-    overwrite.view_channel = False
-
     await interaction.channel.set_permissions(
-        interaction.guild.default_role, overwrite=overwrite
+        interaction.guild.default_role,
+        view_channel=False
     )
-    await interaction.response.send_message("🙈 Channel hidden.")
+
+    await interaction.response.send_message(
+        "🙈 Channel hidden!",
+        ephemeral=True
+    )
 
 
-@bot.tree.command(name="unhide", description="Unhide this channel.")
-@app_commands.checks.has_permissions(manage_channels=True)
+# ==============================
+# UNHIDE CHANNEL
+# ==============================
+
+@bot.tree.command(name="unhide", description="Show this channel")
+@admin_only()
 async def unhide(interaction: discord.Interaction):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(
-            "Use this in a text channel.", ephemeral=True
-        )
-
-    overwrite = interaction.channel.overwrites_for(
-        interaction.guild.default_role
-    )
-    overwrite.view_channel = None
-
     await interaction.channel.set_permissions(
-        interaction.guild.default_role, overwrite=overwrite
+        interaction.guild.default_role,
+        view_channel=None
     )
-    await interaction.response.send_message("👀 Channel unhidden.")
+
+    await interaction.response.send_message(
+        "👀 Channel visible!"
+    )
 
 
-@bot.tree.command(name="slowmode", description="Set channel slowmode.")
-@app_commands.describe(seconds="Slowmode from 0 to 21600 seconds")
-@app_commands.checks.has_permissions(manage_channels=True)
+# ==============================
+# SLOWMODE
+# ==============================
+
+@bot.tree.command(name="slowmode", description="Set channel slowmode")
+@admin_only()
+@app_commands.describe(
+    seconds="Slowmode duration (0-21600)"
+)
 async def slowmode(
     interaction: discord.Interaction,
     seconds: app_commands.Range[int, 0, 21600]
 ):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(
-            "Use this in a text channel.", ephemeral=True
-        )
+    await interaction.channel.edit(
+        slowmode_delay=seconds
+    )
 
-    await interaction.channel.edit(slowmode_delay=seconds)
     await interaction.response.send_message(
-        f"🐢 Slowmode set to {seconds} seconds."
+        f"⏱️ Slowmode set to {seconds} seconds!"
     )
 
 
-@bot.tree.command(name="clear", description="Delete recent messages.")
-@app_commands.describe(amount="Number of messages to delete (1-100)")
-@app_commands.checks.has_permissions(manage_messages=True)
+# ==============================
+# CLEAR MESSAGES
+# ==============================
+
+@bot.tree.command(name="clear", description="Delete recent messages")
+@admin_only()
+@app_commands.describe(
+    amount="Number of messages (1-100)"
+)
 async def clear(
     interaction: discord.Interaction,
     amount: app_commands.Range[int, 1, 100]
 ):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(
-            "Use this in a text channel.", ephemeral=True
-        )
-
     await interaction.response.defer(ephemeral=True)
-    deleted = await interaction.channel.purge(limit=amount)
+
+    deleted = await interaction.channel.purge(
+        limit=amount
+    )
 
     await interaction.followup.send(
-        f"🧹 Deleted {len(deleted)} messages.", ephemeral=True
+        f"🧹 Deleted {len(deleted)} messages.",
+        ephemeral=True
     )
 
 
-# ---------------- ORDERS ----------------
+# ==============================
+# PENDING ORDER - ORIGINAL FORMAT
+# ==============================
 
-@bot.tree.command(name="pending", description="Post a pending order.")
-async def pending(interaction: discord.Interaction, order: str):
-    channel = await get_text_channel(
-        interaction.guild, PENDING_CHANNEL_ID
-    )
-
-    if channel is None:
-        return await interaction.response.send_message(
-            "Pending channel not found. Check its ID and bot permissions.",
-            ephemeral=True
-        )
-
+@bot.tree.command(name="pending", description="Create a pending order")
+@admin_only()
+@app_commands.describe(
+    currency="Amount of currency",
+    price="Price paid in USD"
+)
+async def pending(
+    interaction: discord.Interaction,
+    currency: str,
+    price: str
+):
     embed = discord.Embed(
-        title="🕒 Pending Order",
-        description=order,
-        color=discord.Color.orange()
+        title="📥 PENDING ORDER",
+        color=discord.Color.gold()
     )
-    embed.set_footer(text=f"Posted by {interaction.user}")
 
-    await channel.send(embed=embed)
+    embed.add_field(
+        name="👤 Username",
+        value="**Anonymous**",
+        inline=False
+    )
+
+    embed.add_field(
+        name="🪙 Currency",
+        value=currency
+    )
+
+    embed.add_field(
+        name="💵 Paid",
+        value=f"${price}"
+    )
+
+    embed.add_field(
+        name="⏳ Status",
+        value="Waiting for delivery",
+        inline=False
+    )
+
+    embed.set_footer(
+        text="Currency Store"
+    )
+
     await interaction.response.send_message(
-        f"Posted in {channel.mention}.", ephemeral=True
+        embed=embed
     )
 
 
-@bot.tree.command(name="completed", description="Post a completed order.")
-async def completed(interaction: discord.Interaction, order: str):
-    channel = await get_text_channel(
-        interaction.guild, COMPLETED_CHANNEL_ID
-    )
+# ==============================
+# COMPLETED ORDER - ORIGINAL FORMAT
+# ==============================
 
-    if channel is None:
-        return await interaction.response.send_message(
-            "Completed channel not found. Check its ID and bot permissions.",
-            ephemeral=True
-        )
-
+@bot.tree.command(name="completed", description="Create a completed order")
+@admin_only()
+@app_commands.describe(
+    currency="Amount of currency",
+    price="Price paid in USD"
+)
+async def completed(
+    interaction: discord.Interaction,
+    currency: str,
+    price: str
+):
     embed = discord.Embed(
-        title="✅ Completed Order",
-        description=order,
+        title="✅ COMPLETED ORDER",
         color=discord.Color.green()
     )
-    embed.set_footer(text=f"Posted by {interaction.user}")
 
-    await channel.send(embed=embed)
+    embed.add_field(
+        name="👤 Username",
+        value="**Anonymous**",
+        inline=False
+    )
+
+    embed.add_field(
+        name="🪙 Currency",
+        value=currency
+    )
+
+    embed.add_field(
+        name="💵 Paid",
+        value=f"${price}"
+    )
+
+    embed.add_field(
+        name="✅ Status",
+        value="Successfully delivered",
+        inline=False
+    )
+
+    embed.set_footer(
+        text="Currency Store"
+    )
+
     await interaction.response.send_message(
-        f"Posted in {channel.mention}.", ephemeral=True
+        embed=embed
     )
 
 
-# ---------------- AUTOROLE ----------------
+# ==============================
+# AUTOROLE
+# ==============================
 
-@bot.tree.command(name="autorole", description="Set the new-member role.")
-@app_commands.checks.has_permissions(manage_roles=True)
+@bot.tree.command(name="autorole", description="Set the automatic join role")
+@admin_only()
+@app_commands.describe(role="Role new members will receive")
 async def autorole(
     interaction: discord.Interaction,
     role: discord.Role
 ):
-    bot_member = interaction.guild.me
-
-    if bot_member is None or role >= bot_member.top_role:
+    if role.is_default():
         return await interaction.response.send_message(
-            "Move my bot role above the role you want me to assign.",
+            "❌ You cannot set @everyone as the autorole.",
             ephemeral=True
         )
 
-    set_setting(interaction.guild_id, "autorole", str(role.id))
+    set_setting(
+        f"autorole_{interaction.guild.id}",
+        role.id
+    )
 
     await interaction.response.send_message(
-        f"✅ Autorole set to {role.mention}.", ephemeral=True
+        f"✅ Autorole set to {role.mention}."
     )
 
 
 @bot.event
-async def on_member_join(member: discord.Member):
-    role_id = get_setting(member.guild.id, "autorole")
+async def on_member_join(member):
+    role_id = get_setting(
+        f"autorole_{member.guild.id}"
+    )
 
     if not role_id:
         return
 
     role = member.guild.get_role(int(role_id))
 
-    if role is None:
-        return
+    if role:
+        try:
+            await member.add_roles(
+                role,
+                reason="Automatic join role"
+            )
+        except discord.Forbidden:
+            print("Could not assign autorole. Check bot role hierarchy.")
 
-    try:
-        await member.add_roles(role, reason="Configured autorole")
-    except discord.HTTPException as error:
-        print(f"Autorole error: {error}")
 
-
-# ---------------- TICKETS ----------------
+# ==============================
+# TICKET MODAL
+# ==============================
 
 class TicketModal(discord.ui.Modal, title="Create a Support Ticket"):
-    subject = discord.ui.TextInput(
+
+    reason = discord.ui.TextInput(
         label="What do you need help with?",
-        placeholder="Describe your question or order issue...",
-        max_length=300,
-        style=discord.TextStyle.paragraph
+        placeholder="Explain your issue...",
+        style=discord.TextStyle.paragraph,
+        max_length=1000
     )
 
     async def on_submit(self, interaction: discord.Interaction):
         guild = interaction.guild
 
-        if guild is None:
-            return await interaction.response.send_message(
-                "This can only be used in a server.", ephemeral=True
-            )
-
-        existing = discord.utils.find(
-            lambda channel: (
-                isinstance(channel, discord.TextChannel)
-                and not channel.name.startswith("closed-")
-                and channel.topic == f"ticket-owner:{interaction.user.id}"
-            ),
-            guild.text_channels
+        existing = discord.utils.get(
+            guild.text_channels,
+            topic=f"ticket-owner:{interaction.user.id}"
         )
 
         if existing:
             return await interaction.response.send_message(
-                f"You already have a ticket: {existing.mention}",
+                f"❌ You already have an open ticket: {existing.mention}",
                 ephemeral=True
-            )
-
-        bot_member = guild.me
-
-        if bot_member is None:
-            return await interaction.response.send_message(
-                "Couldn't verify bot permissions.", ephemeral=True
             )
 
         overwrites = {
@@ -360,105 +395,91 @@ class TicketModal(discord.ui.Modal, title="Create a Support Ticket"):
                 send_messages=True,
                 read_message_history=True
             ),
-            bot_member: discord.PermissionOverwrite(
+            guild.me: discord.PermissionOverwrite(
                 view_channel=True,
                 send_messages=True,
-                manage_channels=True,
-                read_message_history=True
+                read_message_history=True,
+                manage_channels=True
             )
         }
 
-        support_role = (
-            guild.get_role(SUPPORT_ROLE_ID)
-            if SUPPORT_ROLE_ID else None
+        if SUPPORT_ROLE_ID:
+            support_role = guild.get_role(SUPPORT_ROLE_ID)
+
+            if support_role:
+                overwrites[support_role] = discord.PermissionOverwrite(
+                    view_channel=True,
+                    send_messages=True,
+                    read_message_history=True
+                )
+
+        category = discord.utils.get(
+            guild.categories,
+            name="Tickets"
         )
 
-        if support_role:
-            overwrites[support_role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True
-            )
+        if category is None:
+            category = await guild.create_category("Tickets")
 
-        safe_name = re.sub(
-            r"[^a-z0-9-]", "-", interaction.user.name.lower()
+        channel = await guild.create_text_channel(
+            name=f"ticket-{interaction.user.name}".lower().replace(" ", "-"),
+            category=category,
+            overwrites=overwrites,
+            topic=f"ticket-owner:{interaction.user.id}"
         )
-        safe_name = re.sub(r"-+", "-", safe_name).strip("-")[:20]
-        channel_name = f"ticket-{safe_name or 'member'}"
-
-        try:
-            ticket_channel = await guild.create_text_channel(
-                name=channel_name,
-                topic=f"ticket-owner:{interaction.user.id}",
-                overwrites=overwrites,
-                reason=f"Ticket opened by {interaction.user}"
-            )
-        except discord.Forbidden:
-            return await interaction.response.send_message(
-                "I need Manage Channels permission to create tickets.",
-                ephemeral=True
-            )
-        except discord.HTTPException as error:
-            return await interaction.response.send_message(
-                f"Ticket creation failed: {error}", ephemeral=True
-            )
 
         embed = discord.Embed(
             title="🎫 Support Ticket",
             description=(
-                f"Hello {interaction.user.mention}!\n"
-                "Staff will be with you soon.\n\n"
-                f"**Request:**\n{self.subject.value}"
+                f"Hello {interaction.user.mention}!\n\n"
+                f"**Reason:**\n{self.reason.value}"
             ),
             color=discord.Color.blurple()
         )
 
-        mentions = interaction.user.mention
-        if support_role:
-            mentions += f" {support_role.mention}"
-
-        try:
-            await ticket_channel.send(
-                content=mentions,
-                embed=embed,
-                view=TicketControls()
-            )
-        except discord.HTTPException:
-            try:
-                await ticket_channel.delete()
-            except discord.HTTPException:
-                pass
-
-            return await interaction.response.send_message(
-                "Ticket was created, but I couldn't post its opening message.",
-                ephemeral=True
-            )
+        await channel.send(
+            content=interaction.user.mention,
+            embed=embed,
+            view=TicketControls()
+        )
 
         await interaction.response.send_message(
-            f"Your ticket has been created: {ticket_channel.mention}",
+            f"✅ Your ticket has been created: {channel.mention}",
             ephemeral=True
         )
 
 
+# ==============================
+# TICKET PANEL
+# ==============================
+
 class TicketPanel(discord.ui.View):
+
     def __init__(self):
         super().__init__(timeout=None)
 
     @discord.ui.button(
         label="Create Ticket",
         emoji="🎫",
-        style=discord.ButtonStyle.primary,
-        custom_id="storebot:ticket:create"
+        style=discord.ButtonStyle.green,
+        custom_id="create_ticket"
     )
     async def create_ticket(
         self,
         interaction: discord.Interaction,
         button: discord.ui.Button
     ):
-        await interaction.response.send_modal(TicketModal())
+        await interaction.response.send_modal(
+            TicketModal()
+        )
 
+
+# ==============================
+# TICKET CONTROLS
+# ==============================
 
 class TicketControls(discord.ui.View):
+
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -466,7 +487,7 @@ class TicketControls(discord.ui.View):
         label="Close Ticket",
         emoji="🔒",
         style=discord.ButtonStyle.danger,
-        custom_id="storebot:ticket:close"
+        custom_id="close_ticket"
     )
     async def close_ticket(
         self,
@@ -474,98 +495,80 @@ class TicketControls(discord.ui.View):
         button: discord.ui.Button
     ):
         channel = interaction.channel
+        guild = interaction.guild
 
-        if not isinstance(channel, discord.TextChannel) or not channel.topic:
+        if not channel.topic or not channel.topic.startswith("ticket-owner:"):
             return await interaction.response.send_message(
-                "This is not a ticket channel.", ephemeral=True
+                "❌ This is not a valid ticket channel.",
+                ephemeral=True
             )
 
-        match = re.fullmatch(
-            r"ticket-owner:(\d+)", channel.topic
-        )
+        owner_id = int(channel.topic.split(":", 1)[1])
 
-        if not match:
-            return await interaction.response.send_message(
-                "Couldn't identify the ticket owner.", ephemeral=True
-            )
-
-        owner_id = int(match.group(1))
         is_owner = interaction.user.id == owner_id
 
-        staff = (
-            isinstance(interaction.user, discord.Member)
-            and is_support_staff(interaction.user)
+        is_staff = (
+            interaction.user.guild_permissions.manage_channels
+            or (
+                SUPPORT_ROLE_ID != 0
+                and any(
+                    role.id == SUPPORT_ROLE_ID
+                    for role in interaction.user.roles
+                )
+            )
         )
 
-        if not (is_owner or staff):
+        if not is_owner and not is_staff:
             return await interaction.response.send_message(
-                "Only the ticket owner or support staff can close this ticket.",
+                "❌ You cannot close this ticket.",
                 ephemeral=True
             )
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
 
-        try:
-            everyone = channel.overwrites_for(
-                channel.guild.default_role
-            )
-            everyone.view_channel = False
+        owner = guild.get_member(owner_id)
 
+        if owner:
             await channel.set_permissions(
-                channel.guild.default_role,
-                overwrite=everyone
+                owner,
+                view_channel=False,
+                send_messages=False
             )
 
-            owner = channel.guild.get_member(owner_id)
+        await channel.set_permissions(
+            guild.default_role,
+            view_channel=False
+        )
 
-            if owner:
-                owner_permissions = channel.overwrites_for(owner)
-                owner_permissions.view_channel = False
-                owner_permissions.send_messages = False
+        await channel.edit(
+            name=f"closed-{channel.name}"[:100]
+        )
 
-                await channel.set_permissions(
-                    owner, overwrite=owner_permissions
-                )
+        button.disabled = True
 
-            if not channel.name.startswith("closed-"):
-                await channel.edit(
-                    name=f"closed-{channel.name}"[:100],
-                    reason=f"Ticket closed by {interaction.user}"
-                )
+        await interaction.followup.send(
+            "🔒 This ticket has been closed.",
+            view=self
+        )
 
-            button.disabled = True
-            await interaction.message.edit(view=self)
 
-            await interaction.followup.send(
-                "🔒 Ticket closed. Staff access is retained.",
-                ephemeral=True
-            )
-
-        except discord.Forbidden:
-            await interaction.followup.send(
-                "I need Manage Channels permission to close tickets.",
-                ephemeral=True
-            )
-        except discord.HTTPException as error:
-            await interaction.followup.send(
-                f"Ticket closing failed: {error}", ephemeral=True
-            )
-
+# ==============================
+# TICKET SETUP
+# ==============================
 
 @bot.tree.command(
     name="ticket-setup",
-    description="Post the support ticket panel."
+    description="Create the support ticket panel"
 )
-@app_commands.checks.has_permissions(manage_guild=True)
+@admin_only()
 async def ticket_setup(interaction: discord.Interaction):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message(
-            "Use this command in a text channel.", ephemeral=True
-        )
 
     embed = discord.Embed(
-        title="🎫 Need Help?",
-        description="Press the button below to open a private support ticket.",
+        title="🎫 Support Tickets",
+        description=(
+            "Need help? Click the button below to open a support ticket.\n"
+            "Our team will assist you as soon as possible."
+        ),
         color=discord.Color.blurple()
     )
 
@@ -575,11 +578,24 @@ async def ticket_setup(interaction: discord.Interaction):
     )
 
     await interaction.response.send_message(
-        "✅ Ticket panel posted.", ephemeral=True
+        "✅ Ticket panel created!",
+        ephemeral=True
     )
 
 
-# ---------------- ERROR HANDLING ----------------
+# ==============================
+# PERSISTENT VIEWS
+# ==============================
+
+@bot.event
+async def setup_hook():
+    bot.add_view(TicketPanel())
+    bot.add_view(TicketControls())
+
+
+# ==============================
+# ERROR HANDLING
+# ==============================
 
 @bot.tree.error
 async def on_app_command_error(
@@ -587,27 +603,25 @@ async def on_app_command_error(
     error: app_commands.AppCommandError
 ):
     if isinstance(error, app_commands.MissingPermissions):
-        message = "❌ You don't have permission to use that command."
-    elif isinstance(error, app_commands.BotMissingPermissions):
-        message = "❌ I'm missing a required permission."
+        message = "❌ You don't have permission to use this command."
     else:
-        print(f"Application command error: {repr(error)}")
         message = "❌ Something went wrong."
+        print(error)
 
-    try:
-        if interaction.response.is_done():
-            await interaction.followup.send(
-                message, ephemeral=True
-            )
-        else:
-            await interaction.response.send_message(
-                message, ephemeral=True
-            )
-    except discord.HTTPException:
-        pass
+    if interaction.response.is_done():
+        await interaction.followup.send(
+            message,
+            ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(
+            message,
+            ephemeral=True
+        )
 
 
-# ---------------- START BOT ----------------
+# ==============================
+# START BOT
+# ==============================
 
-print("Starting StoreBot...")
 bot.run(TOKEN)
